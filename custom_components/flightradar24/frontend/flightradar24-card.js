@@ -142,6 +142,14 @@ class Flightradar24Card extends HTMLElement {
   }
 
   _destroyMap() {
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    if (this._resizeRaf) {
+      cancelAnimationFrame(this._resizeRaf);
+      this._resizeRaf = null;
+    }
     if (this._map) {
       try {
         this._map.remove();
@@ -338,28 +346,47 @@ class Flightradar24Card extends HTMLElement {
       .map((item) => `<span>${this._escape(item)}</span>`)
       .join("");
 
+    const photo =
+      flight.aircraft_photo_medium ||
+      flight.aircraft_photo_large ||
+      flight.aircraft_photo_small;
+    const thumbHtml = photo
+      ? `<img class="flight-thumb" src="${this._escape(photo)}" ` +
+        `alt="${this._escape(number)}" loading="lazy" ` +
+        `onerror="this.outerHTML='<div class=&quot;flight-thumb flight-thumb-empty&quot;><ha-icon icon=&quot;mdi:airplane&quot;></ha-icon></div>'" />`
+      : `<div class="flight-thumb flight-thumb-empty"><ha-icon icon="mdi:airplane"></ha-icon></div>`;
+
     return `
       <div class="flight">
-        <div class="flight-main">
-          <ha-icon icon="${this._flightIcon(flight)}"></ha-icon>
-          <strong>${this._escape(number)}</strong>
-          <span class="muted">${this._escape(flight.airline_short || flight.airline || "")}</span>
+        ${thumbHtml}
+        <div class="flight-body">
+          <div class="flight-main">
+            <ha-icon icon="${this._flightIcon(flight)}"></ha-icon>
+            <strong>${this._escape(number)}</strong>
+            <span class="muted">${this._escape(flight.airline_short || flight.airline || "")}</span>
+          </div>
+          ${
+            route
+              ? `<div class="flight-route">${route}</div>`
+              : ""
+          }
+          ${stats ? `<div class="flight-meta">${stats}</div>` : ""}
         </div>
-        ${
-          route
-            ? `<div class="flight-route">${route}</div>`
-            : ""
-        }
-        ${stats ? `<div class="flight-meta">${stats}</div>` : ""}
       </div>
     `;
   }
 
   _styles() {
     return `
-      :host { display: block; }
-      ha-card { overflow: hidden; }
+      :host { display: block; height: 100%; }
+      ha-card {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        overflow: hidden;
+      }
       .header {
+        flex: 0 0 auto;
         display: flex;
         justify-content: space-between;
         align-items: baseline;
@@ -376,10 +403,21 @@ class Flightradar24Card extends HTMLElement {
         color: var(--secondary-text-color);
         font-size: 0.9rem;
       }
+      .body {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        align-items: stretch;
+        gap: 12px;
+        padding: 0 0 16px;
+        container-type: inline-size;
+        container-name: fr24body;
+      }
       .map-wrap {
         position: relative;
-        width: 100%;
-        aspect-ratio: 16 / 10;
+        flex: 1 1 58%;
+        min-width: 0;
+        height: 100%;
         background: var(--divider-color);
         z-index: 0;
       }
@@ -406,16 +444,64 @@ class Flightradar24Card extends HTMLElement {
         color: var(--secondary-text-color);
       }
       .flights {
-        padding: 8px 16px 16px;
+        flex: 1 1 42%;
+        min-width: 0;
+        height: 100%;
+        padding: 0 16px;
         display: flex;
         flex-direction: column;
         gap: 10px;
-        max-height: 280px;
         overflow: auto;
+      }
+      /* Below this container width, stack the map above the flight list
+         instead of side-by-side. The list then fills whatever vertical
+         space is left (useful in a panel view) and scrolls if needed. */
+      @container fr24body (max-width: 480px) {
+        .body {
+          flex-direction: column;
+        }
+        .map-wrap {
+          flex: 0 0 auto;
+          width: 100%;
+          height: auto;
+          aspect-ratio: 16 / 10;
+        }
+        .flights {
+          flex: 1 1 auto;
+          width: 100%;
+          height: auto;
+          min-height: 0;
+          padding: 8px 16px 0;
+        }
       }
       .flight {
         border-top: 1px solid var(--divider-color);
         padding-top: 8px;
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+      }
+      .flight-thumb {
+        flex-shrink: 0;
+        width: 84px;
+        height: 60px;
+        object-fit: cover;
+        border-radius: 6px;
+        background: var(--divider-color);
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
+      }
+      .flight-thumb-empty {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--secondary-text-color);
+      }
+      .flight-thumb-empty ha-icon {
+        --mdc-icon-size: 26px;
+      }
+      .flight-body {
+        flex: 1 1 auto;
+        min-width: 0;
       }
       .flight-main {
         display: flex;
@@ -511,11 +597,13 @@ class Flightradar24Card extends HTMLElement {
           <h2 id="title"></h2>
           <div class="count" id="count"></div>
         </div>
-        <div class="map-wrap">
-          <div id="map"></div>
+        <div class="body">
+          <div class="map-wrap">
+            <div id="map"></div>
+          </div>
+          <div class="flights" id="flights"></div>
         </div>
         <div class="warning" id="warning" style="display:none;"></div>
-        <div class="flights" id="flights"></div>
       </ha-card>
     `;
   }
@@ -586,6 +674,22 @@ class Flightradar24Card extends HTMLElement {
     this._markerById = new Map();
     // Leaflet needs a tick after being inserted into shadow DOM.
     requestAnimationFrame(() => this._map?.invalidateSize());
+    // The container's real size can keep changing after this point (panel
+    // view height settling, flex/container-query layout, dashboard resize,
+    // orientation change on a wall display) — Leaflet only recalculates its
+    // internal size when told to, so watch the element and re-sync.
+    if (typeof ResizeObserver !== "undefined") {
+      this._resizeObserver = new ResizeObserver(() => {
+        if (this._resizeRaf) {
+          cancelAnimationFrame(this._resizeRaf);
+        }
+        this._resizeRaf = requestAnimationFrame(() => {
+          this._resizeRaf = null;
+          this._map?.invalidateSize();
+        });
+      });
+      this._resizeObserver.observe(mapEl);
+    }
     return this._map;
   }
 
@@ -806,12 +910,20 @@ class Flightradar24Card extends HTMLElement {
       this._lastBoundsKey = boundsKey;
 
       // Match map viewport aspect ratio to the geographic bounds so fitBounds
-      // can pin the zone flush to all four edges (no letterboxing).
+      // can pin the zone flush to all four edges (no letterboxing). Only
+      // relevant in the stacked (narrow) layout — in the side-by-side
+      // layout the map has a fixed height and simply fills it.
       if (mapWrap) {
-        const latSpan = Math.max(Math.abs(parsed.north - parsed.south), 1e-6);
-        const lonSpan = Math.max(Math.abs(parsed.east - parsed.west), 1e-6);
-        const widthFactor = lonSpan * Math.cos((parsed.lat * Math.PI) / 180);
-        mapWrap.style.aspectRatio = `${widthFactor} / ${latSpan}`;
+        const usesAspectRatio =
+          getComputedStyle(mapWrap).aspectRatio !== "auto";
+        if (usesAspectRatio) {
+          const latSpan = Math.max(Math.abs(parsed.north - parsed.south), 1e-6);
+          const lonSpan = Math.max(Math.abs(parsed.east - parsed.west), 1e-6);
+          const widthFactor = lonSpan * Math.cos((parsed.lat * Math.PI) / 180);
+          mapWrap.style.aspectRatio = `${widthFactor} / ${latSpan}`;
+        } else {
+          mapWrap.style.aspectRatio = "";
+        }
       }
 
       if (this._areaRect) {
